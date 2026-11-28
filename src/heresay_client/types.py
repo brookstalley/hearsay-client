@@ -13,7 +13,7 @@ from typing import Any
 
 class Misshapen(ValueError):
     """An answer that does not match the contract: a field missing, of the wrong JSON type, or a value that does not
-    parse. The client raises it as ``HearsayError("unexpected_response")``; nothing else is, so a bug in the client's
+    parse. The client raises it as ``HeresayError("unexpected_response")``; nothing else is, so a bug in the client's
     own code is never reported as the service's."""
 
 
@@ -26,7 +26,7 @@ def wire_time(value: datetime) -> str:
     :raises ValueError: the time has no time zone, so which instant it names is unknown
     """
     if value.tzinfo is None:
-        raise ValueError("a time sent to Hearsay must carry its time zone")
+        raise ValueError("a time sent to Heresay must carry its time zone")
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
@@ -488,7 +488,7 @@ class SearchResult:
         :raises ValueError: the result has no title
         """
         if self.title is None:
-            raise ValueError("a search result told to Hearsay needs its title")
+            raise ValueError("a search result told to Heresay needs its title")
         return {"rank": self.rank, "url": self.url, "title": self.title, "snippet": self.snippet, "score": self.score}
 
     @classmethod

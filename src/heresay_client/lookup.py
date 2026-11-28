@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from hearsay_client.types import (
+from heresay_client.types import (
     Identifier,
     Misshapen,
     NamedTerm,

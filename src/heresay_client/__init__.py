@@ -1,15 +1,15 @@
-"""A client for Hearsay's wire contract. It imports nothing from the service and is built against the contract alone."""
+"""A client for Heresay's wire contract. It imports nothing from the service and is built against the contract alone."""
 
-# prawduct:allow prawduct/test-scope -- the package's names are the client's public API, imported as hearsay_client.X by every consumer
-from hearsay_client.client import (
+# prawduct:allow prawduct/test-scope -- the package's names are the client's public API, imported as heresay_client.X by every consumer
+from heresay_client.client import (
     CONTRACT_VERSION,
     ContractMismatchError,
-    HearsayClient,
-    HearsayError,
+    HeresayClient,
+    HeresayError,
     RetryPolicy,
     check_handshake,
 )
-from hearsay_client.lookup import (
+from heresay_client.lookup import (
     Hop,
     HopQualifier,
     LookedUp,
@@ -24,7 +24,7 @@ from hearsay_client.lookup import (
     SameClaim,
     StartResolved,
 )
-from hearsay_client.types import (
+from heresay_client.types import (
     AboutItem,
     AboutTold,
     Claimant,
@@ -96,8 +96,8 @@ __all__ = [
     "Fetch",
     "FetchTold",
     "Handshake",
-    "HearsayClient",
-    "HearsayError",
+    "HeresayClient",
+    "HeresayError",
     "Hop",
     "HopQualifier",
     "Identifier",

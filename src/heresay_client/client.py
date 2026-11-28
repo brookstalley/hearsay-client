@@ -1,11 +1,11 @@
-"""The Hearsay client: the startup handshake, typed tells and look-ups, and capped retries (`api-contract.md`).
+"""The Heresay client: the startup handshake, typed tells and look-ups, and capped retries (`api-contract.md`).
 
-Open it with :meth:`HearsayClient.connect`, or as an async context manager, which calls it. The handshake fails at
+Open it with :meth:`HeresayClient.connect`, or as an async context manager, which calls it. The handshake fails at
 startup, before any data call, when the service does not serve this client's contract major, serves it at an older
 minor, or belongs to another environment than the one the client was configured for (handoff #5, #4).
 
 A failure is raised, never turned into an empty answer: a timeout, an unreachable service or a 5xx means there is
-no stored result, not that the store holds nothing. Every failure is a :class:`HearsayError`, an answer whose body
+no stored result, not that the store holds nothing. Every failure is a :class:`HeresayError`, an answer whose body
 does not match the contract included (``unexpected_response``), so a caller catches that one type and nothing that
 could hide its own bugs. A service that does not answer fails the call at once, so a
 caller looking up before a fetch carries on without reuse rather than waiting out retries; a tell that fails is the
@@ -24,8 +24,8 @@ from typing import Any, Self, TypeVar
 
 import httpx
 
-from hearsay_client.lookup import LookedUp, Lookup
-from hearsay_client.types import (
+from heresay_client.lookup import LookedUp, Lookup
+from heresay_client.types import (
     AboutTold,
     CurationLoaded,
     CurationTerm,
@@ -68,19 +68,27 @@ T = TypeVar("T")
 #: The contract version this client is built against. It is sent on every call but the handshake.
 CONTRACT_VERSION = "1.5"
 
-CONTRACT_HEADER = "Hearsay-Contract"
+CONTRACT_HEADER = "Heresay-Contract"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 _VERSION = re.compile(r"(\d+)\.(\d+)")
 
+#: Transport failures httpx raises before a request leaves this machine: nothing of that attempt reached the service.
+_BEFORE_SENDING = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 
-class HearsayError(Exception):
+
+class HeresayError(Exception):
     """A call failed. ``code`` is the contract's error code, or ``unreachable`` when no answer came back.
 
     :ivar status: the HTTP status, or None when no answer came back
     :ivar retryable: whether the contract says the call may be tried again
     :ivar request_id: the id the service gave the call, for its operator's logs
     :ivar errors: each failing field's path and code
+    :ivar reached: whether any attempt of the call may have reached the service, so the service may have acted on it.
+        False only when every attempt failed before its request left this machine (no connection could be made), so
+        a caller can say nothing was sent. True when unsure, since claiming nothing was sent is the claim that misleads
+    :ivar timed_out: whether the last attempt passed the client's timeout, at any step: connecting, sending or waiting
+        for the answer (with ``reached`` True, it is the answer that did not come in time)
     """
 
     def __init__(
@@ -93,6 +101,8 @@ class HearsayError(Exception):
         retryable: bool = False,
         request_id: str | None = None,
         errors: list[tuple[str, str]] | None = None,
+        reached: bool = True,
+        timed_out: bool = False,
     ) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
@@ -101,9 +111,11 @@ class HearsayError(Exception):
         self.retryable = retryable
         self.request_id = request_id
         self.errors = errors or []
+        self.reached = reached
+        self.timed_out = timed_out
 
 
-class ContractMismatchError(HearsayError):
+class ContractMismatchError(HeresayError):
     """The service cannot serve this client: another environment, or no contract version this client can use."""
 
 
@@ -127,11 +139,11 @@ def _version(text: str) -> tuple[int, int]:
 def check_handshake(handshake: Handshake, *, contract: str, environment: str) -> ServedContract:
     """The served contract this client will use, or why it cannot use any.
 
-    :raises ContractMismatchError: the service is not Hearsay, is in another environment, does not serve the
+    :raises ContractMismatchError: the service is not Heresay, is in another environment, does not serve the
         client's major, or serves it at a minor older than the client's
     """
-    if handshake.service != "hearsay":
-        raise ContractMismatchError("contract_unsupported", f"the service is {handshake.service!r}, not hearsay")
+    if handshake.service != "heresay":
+        raise ContractMismatchError("contract_unsupported", f"the service is {handshake.service!r}, not heresay")
     if handshake.environment != environment:
         raise ContractMismatchError(
             "contract_unsupported",
@@ -151,11 +163,11 @@ def check_handshake(handshake: Handshake, *, contract: str, environment: str) ->
             "contract_unsupported", f"the service serves {newest.version}, older than this client's {contract}"
         )
     if newest.status == "deprecated":
-        log.warning("Hearsay contract %s is deprecated, sunset %s", newest.version, newest.sunset)
+        log.warning("Heresay contract %s is deprecated, sunset %s", newest.version, newest.sunset)
     return newest
 
 
-def _problem(response: httpx.Response) -> HearsayError:
+def _problem(response: httpx.Response) -> HeresayError:
     """The error a failed response carries, read as the contract's problem object where it is one. A problem object
     whose fields are of the wrong type is ``unexpected_response`` too, retryable only as a gateway failure is: a
     ``retryable`` that is not a boolean is never read as one."""
@@ -166,7 +178,7 @@ def _problem(response: httpx.Response) -> HearsayError:
     gateway = response.status_code in (502, 503, 504)
     if not isinstance(body, dict) or "code" not in body:
         # Not the service's answer, such as a proxy's page. A gateway failure may pass; anything else is not ours.
-        return HearsayError(
+        return HeresayError(
             "unexpected_response",
             f"HTTP {response.status_code} without a problem object",
             status=response.status_code,
@@ -174,7 +186,7 @@ def _problem(response: httpx.Response) -> HearsayError:
             request_id=response.headers.get("request-id"),
         )
     try:
-        return HearsayError(
+        return HeresayError(
             _str(body, "code"),
             _str(body, "title", nullable=True, optional=True) or "",
             status=response.status_code,
@@ -184,7 +196,7 @@ def _problem(response: httpx.Response) -> HearsayError:
             errors=[(_str(error, "path"), _str(error, "code")) for error in _list(body, "errors", optional=True)],
         )
     except Misshapen as error:
-        return HearsayError(
+        return HeresayError(
             "unexpected_response",
             f"HTTP {response.status_code} with a problem object that does not match the contract ({error})",
             status=response.status_code,
@@ -208,12 +220,12 @@ def _shaped(what: str, answer: _Answer, read: Callable[[dict[str, Any]], T]) -> 
     carries the call's status and request id, so the service's log line for it can be found. Only the readers'
     :class:`Misshapen` is caught, so a bug in the client's own code surfaces as itself, never as the service's.
 
-    :raises HearsayError: ``unexpected_response``
+    :raises HeresayError: ``unexpected_response``
     """
     try:
         return read(answer.body)
     except Misshapen as error:
-        raise HearsayError(
+        raise HeresayError(
             "unexpected_response",
             f"the answer to {what} does not match the contract ({error})",
             status=answer.status,
@@ -238,8 +250,8 @@ def _retry_after(response: httpx.Response) -> float:
         return 0.0
 
 
-class HearsayClient:
-    """Typed calls to one Hearsay service, as one product (the key names it).
+class HeresayClient:
+    """Typed calls to one Heresay service, as one product (the key names it).
 
     :param base_url: the service's address
     :param key: the product's bearer key
@@ -292,7 +304,7 @@ class HearsayClient:
         """Call the handshake and check it. Every data call needs it first.
 
         :raises ContractMismatchError: the service cannot serve this client
-        :raises HearsayError: the handshake itself failed
+        :raises HeresayError: the handshake itself failed
         """
         answer = await self._request("GET", "/contract", contract=False)
         handshake = _shaped("GET /contract", answer, Handshake.read)
@@ -592,6 +604,8 @@ class HearsayClient:
         url = f"{self._base_url}{path}"
         retried_internal = False
         attempt = 0
+        # Whether any attempt so far may have reached the service, which a later attempt's failure does not undo.
+        reached = False
         while True:
             try:
                 response = await self._http.request(
@@ -600,12 +614,18 @@ class HearsayClient:
             except httpx.TransportError as error:
                 # Not retried: a service that does not answer is failed at once, so the caller can carry on
                 # without reuse (architecture.md, Service down) instead of waiting out every retry's timeout.
-                raise HearsayError("unreachable", f"no answer from Hearsay ({type(error).__name__})") from error
+                raise HeresayError(
+                    "unreachable",
+                    f"no answer from Heresay ({type(error).__name__})",
+                    reached=reached or not isinstance(error, _BEFORE_SENDING),
+                    timed_out=isinstance(error, httpx.TimeoutException),
+                ) from error
+            reached = True
             if response.is_success:
                 try:
                     answer: dict[str, Any] = response.json()
                 except ValueError as error:
-                    raise HearsayError(
+                    raise HeresayError(
                         "unexpected_response",
                         f"HTTP {response.status_code} with a body that is not JSON",
                         status=response.status_code,
@@ -620,7 +640,7 @@ class HearsayClient:
             wait = self._retry.waits[attempt] * (1 + random.uniform(0, self._retry.jitter))
             wait = max(wait, _retry_after(response))
             log.warning(
-                "Hearsay %s %s failed with %s (request %s); trying again in %.2f s",
+                "Heresay %s %s failed with %s (request %s); trying again in %.2f s",
                 method,
                 path,
                 failure.code,
