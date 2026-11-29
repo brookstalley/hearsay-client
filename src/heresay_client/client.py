@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self, TypeVar
+from urllib.parse import quote
 
 import httpx
 
@@ -66,12 +67,15 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 #: The contract version this client is built against. It is sent on every call but the handshake.
-CONTRACT_VERSION = "1.5"
+CONTRACT_VERSION = "1.6"
 
 CONTRACT_HEADER = "Heresay-Contract"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 _VERSION = re.compile(r"(\d+)\.(\d+)")
+
+#: A path variable in a route the catalogue gives, such as ``{document}``.
+_PATH_VARIABLE = re.compile(r"\{([a-z_]+)\}")
 
 #: Transport failures httpx raises before a request leaves this machine: nothing of that attempt reached the service.
 _BEFORE_SENDING = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
@@ -85,10 +89,13 @@ class HeresayError(Exception):
     :ivar request_id: the id the service gave the call, for its operator's logs
     :ivar errors: each failing field's path and code
     :ivar reached: whether any attempt of the call may have reached the service, so the service may have acted on it.
-        False only when every attempt failed before its request left this machine (no connection could be made), so
-        a caller can say nothing was sent. True when unsure, since claiming nothing was sent is the claim that misleads
+        False only when nothing of the call left this machine: the client refused it before sending (a path parameter
+        it cannot send, a key the operation does not take, an operation the catalogue does not list for this key), or
+        every attempt failed before its request was sent (no connection could be made). So a caller can say nothing
+        was sent. True when unsure, since claiming nothing was sent is the claim that misleads
     :ivar timed_out: whether the last attempt passed the client's timeout, at any step: connecting, sending or waiting
         for the answer (with ``reached`` True, it is the answer that did not come in time)
+    :ivar problem: the service's problem object as it came, for a refusal the service answered; None otherwise
     """
 
     def __init__(
@@ -103,6 +110,7 @@ class HeresayError(Exception):
         errors: list[tuple[str, str]] | None = None,
         reached: bool = True,
         timed_out: bool = False,
+        problem: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
@@ -113,10 +121,33 @@ class HeresayError(Exception):
         self.errors = errors or []
         self.reached = reached
         self.timed_out = timed_out
+        self.problem = problem
 
 
 class ContractMismatchError(HeresayError):
-    """The service cannot serve this client: another environment, or no contract version this client can use."""
+    """The service cannot serve this client: another environment, or no contract version this client can use.
+
+    :ivar client_contract: the version this client states (``CONTRACT_VERSION``)
+    :ivar served: every version the service's handshake lists
+    :ivar served_newest: the newest the service serves of this client's major, or None when it serves none of it. A
+        service serving an older minor than the client's is one the client cannot use until it serves that minor: a
+        consumer keeps the earlier client until then (``CHANGELOG.md``)
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        client_contract: str | None = None,
+        served: tuple[str, ...] = (),
+        served_newest: str | None = None,
+        **rest: Any,
+    ) -> None:
+        super().__init__(code, message, **rest)
+        self.client_contract = client_contract
+        self.served = served
+        self.served_newest = served_newest
 
 
 @dataclass(frozen=True)
@@ -142,25 +173,41 @@ def check_handshake(handshake: Handshake, *, contract: str, environment: str) ->
     :raises ContractMismatchError: the service is not Heresay, is in another environment, does not serve the
         client's major, or serves it at a minor older than the client's
     """
+    served = tuple(each.version for each in handshake.contracts)
     if handshake.service != "heresay":
-        raise ContractMismatchError("contract_unsupported", f"the service is {handshake.service!r}, not heresay")
+        raise ContractMismatchError(
+            "contract_unsupported",
+            f"the service is {handshake.service!r}, not heresay",
+            client_contract=contract,
+            served=served,
+        )
     if handshake.environment != environment:
         raise ContractMismatchError(
             "contract_unsupported",
             f"the service is in environment {handshake.environment!r}, and this client was configured for "
             f"{environment!r}",
+            client_contract=contract,
+            served=served,
         )
     major, minor = _version(contract)
-    same_major = [served for served in handshake.contracts if _version(served.version)[0] == major]
-    offered = ", ".join(served.version for served in handshake.contracts) or "nothing"
+    same_major = [each for each in handshake.contracts if _version(each.version)[0] == major]
+    offered = ", ".join(served) or "nothing"
     if not same_major:
         raise ContractMismatchError(
-            "contract_unsupported", f"the service serves {offered}, and this client is built for {contract}"
+            "contract_unsupported",
+            f"the service serves {offered}, and this client is built for {contract}",
+            client_contract=contract,
+            served=served,
         )
-    newest = max(same_major, key=lambda served: _version(served.version)[1])
+    newest = max(same_major, key=lambda each: _version(each.version)[1])
     if _version(newest.version)[1] < minor:
         raise ContractMismatchError(
-            "contract_unsupported", f"the service serves {newest.version}, older than this client's {contract}"
+            "contract_unsupported",
+            f"the service serves {newest.version}, older than this client's {contract}: keep the earlier client until "
+            f"the service serves {contract}",
+            client_contract=contract,
+            served=served,
+            served_newest=newest.version,
         )
     if newest.status == "deprecated":
         log.warning("Heresay contract %s is deprecated, sunset %s", newest.version, newest.sunset)
@@ -194,6 +241,7 @@ def _problem(response: httpx.Response) -> HeresayError:
             retryable=_bool(body, "retryable", optional=True, default=False),
             request_id=_str(body, "request_id", nullable=True, optional=True),
             errors=[(_str(error, "path"), _str(error, "code")) for error in _list(body, "errors", optional=True)],
+            problem=body,
         )
     except Misshapen as error:
         return HeresayError(
@@ -282,6 +330,8 @@ class HeresayClient:
         self._retry = retry or RetryPolicy()
         self._sleep = sleep
         self.handshake: Handshake | None = None
+        # Each operation's catalogue entry, read once: where it is served and how a retry of it is answered.
+        self._catalogued: dict[str, _Route] = {}
 
     async def __aenter__(self) -> Self:
         try:
@@ -557,23 +607,126 @@ class HeresayClient:
         min_store_state: int | None = None,
         on_behind: str | None = None,
     ) -> KeptDocument:
-        """A kept page's text, or characters ``[start, end)`` of it."""
+        """A kept page's text, or characters ``[start, end)`` of it.
+
+        With no ``end``, the whole text from ``start``: from contract 1.6 the service answers a call with no ``end``
+        one part at a time, at most 20,000 UTF-8 bytes, and says where it stopped with a cut whose ``continue`` reads
+        on; this reads each part in turn until the answer is complete, so a caller gets the whole text as before. The
+        stamp is the first part's: a kept document's text never changes.
+        """
         given = (("start", start), ("end", end), ("min_store_state", min_store_state), ("on_behind", on_behind))
         params = {name: value for name, value in given if value is not None}
-        answer = await self._request("GET", f"/documents/{document}", params=params)
-        return _shaped(
-            "GET /documents/{id}",
-            answer,
-            lambda body: KeptDocument(
-                document=_str(body, "document"),
-                length=_int(body, "length"),
-                start=_int(body, "start"),
-                end=_int(body, "end"),
-                text=_str(body, "text"),
-                mime_type=_str(body, "mime_type", nullable=True),
-                stamp=Stamp.read(_object(body, "stamp")),
-            ),
+        first, cut = _shaped(
+            "GET /documents/{id}", await self._request("GET", f"/documents/{document}", params=params), _part
         )
+        texts, end_at = [first.text], first.end
+        while cut is not None:
+            onward = await self._request("GET", f"/documents/{document}", params={**params, **cut})
+            part, cut = _shaped("GET /documents/{id}", onward, _part)
+            texts.append(part.text)
+            end_at = part.end
+        return KeptDocument(
+            document=first.document,
+            length=first.length,
+            start=first.start,
+            end=end_at,
+            text="".join(texts),
+            mime_type=first.mime_type,
+            stamp=first.stamp,
+        )
+
+    # --- Any operation ---------------------------------------------------------------------------------------------
+
+    async def call(
+        self,
+        operation: str,
+        params: Mapping[str, Any] | None = None,
+        /,
+        *,
+        idempotency_key: str | None = None,
+        **keywords: Any,
+    ) -> dict[str, Any]:
+        """Call any operation the service serves to this key, by name, with its parameters as a mapping, as keywords,
+        or both, and return its body as the service sent it: a result, or for a destructive operation that was
+        proposed, the proposal (HTTP 202). The mapping takes any name, ``operation`` and ``idempotency_key`` among
+        them. Where it is served is read from the catalogue (``operation.list`` at ``full``), once per operation. An
+        operation idempotent by key is sent ``idempotency_key``, or a fresh one, the same on every retry; a call is
+        tried again on a retryable answer only when it is a read or idempotent (by key or by content), so a write that
+        is neither is sent once. A parameter of null is not sent in a query, where it would be sent as empty text.
+
+        :raises HeresayError: the service refused the call, with its problem object in ``problem``; or, the call not
+            sent: ``unknown_operation`` for a name no operation has, with the service's problem object, whose
+            ``errors[0].valid`` holds the nearest names; ``operation_not_allowed`` for an operation this key may not
+            call; ``missing_path_parameter`` for a parameter its path names that is not given or is empty; and
+            ``invalid_path_parameter`` for one that is ``.`` or ``..``, which a URL would not keep as its own segment
+        """
+        route = await self._route(operation)
+        path = route.path
+        sent = {**(params or {}), **keywords}
+        for variable in _PATH_VARIABLE.findall(path):
+            value = sent.pop(variable, None)
+            if value is None or str(value) == "":
+                # An empty segment would call another route, or none, rather than this operation.
+                raise HeresayError(
+                    "missing_path_parameter", f"{operation} needs {variable}, which its path names", reached=False
+                )
+            if str(value) in (".", ".."):
+                # A URL's dot segments are removed, so the request would leave its route.
+                raise HeresayError(
+                    "invalid_path_parameter", f"{variable} cannot be {value!r}, a URL's dot segment", reached=False
+                )
+            path = path.replace(f"{{{variable}}}", quote(str(value), safe=""))
+        headers = {}
+        if route.by == "key":
+            headers[IDEMPOTENCY_HEADER] = idempotency_key or str(uuid.uuid4())
+        elif idempotency_key is not None:
+            # A key the operation does not take would be dropped, and a retry under it would guard nothing.
+            raise HeresayError(
+                "idempotency_key_not_taken", f"{operation} is not idempotent by key, so it takes none", reached=False
+            )
+        # A retry is safe for a read, and for a write whose repeat the service answers as the first (by its key, which
+        # is the same on every attempt, or by its content); any other write is tried once.
+        idempotent = route.effect == "read" or route.by in ("key", "content")
+        if route.method == "GET":
+            query = {name: value for name, value in sent.items() if value is not None}
+            answer = await self._request(route.method, path, params=query, headers=headers, idempotent=idempotent)
+        else:
+            answer = await self._request(route.method, path, json=sent, headers=headers, idempotent=idempotent)
+        return answer.body
+
+    async def _route(self, operation: str) -> _Route:
+        """Where ``operation`` is served and how it may be tried again, read from the catalogue once, and kept only
+        once it is read whole.
+
+        :raises HeresayError: ``unknown_operation``, with the service's problem object, when no operation has the name
+            (the catalogue refuses it ``invalid_field`` at ``operations[0]``); ``operation_not_allowed`` when one has
+            it and this key may not call it (the catalogue lists only what the key may call); each sent nothing of
+            the operation, so ``reached`` is False. ``unexpected_response`` for a catalogue answer that does not match
+            the contract
+        """
+        if operation not in self._catalogued:
+            try:
+                answer = await self._request("POST", "/operation/list", json={"operations": [operation], "detail": "full"})
+            except HeresayError as error:
+                if error.code == "invalid_field" and error.errors[:1] == [("operations[0]", "invalid_field")]:
+                    raise HeresayError(
+                        "unknown_operation",
+                        f"no operation is named {operation}",
+                        status=error.status,
+                        error_class=error.error_class,
+                        request_id=error.request_id,
+                        errors=error.errors,
+                        reached=False,
+                        problem=error.problem,
+                    ) from error
+                raise
+            listed = _shaped("POST /operation/list", answer, _routes)
+            if not listed:
+                raise HeresayError(
+                    "operation_not_allowed", f"{operation} is not an operation this key may call", reached=False
+                )
+            self._catalogued[operation] = listed[0]
+        return self._catalogued[operation]
 
     # --- Transport -------------------------------------------------------------------------------------------------
 
@@ -649,6 +802,54 @@ class HeresayClient:
             )
             attempt += 1
             await self._sleep(wait)
+
+
+@dataclass(frozen=True)
+class _Route:
+    """What ``call`` reads of an operation's catalogue entry: where it is served, its effect, and how it is
+    idempotent (``key``, ``content``, or None)."""
+
+    method: str
+    path: str
+    effect: str
+    by: str | None
+
+
+def _routes(body: dict[str, Any]) -> list[_Route]:
+    """Each operation a catalogue answer lists, as the client calls it."""
+    found = []
+    for entry in _list(body, "operations"):
+        http = _object(entry, "http")
+        idempotency = _object(entry, "idempotency", nullable=True)
+        by = None if idempotency is None else _str(idempotency, "by")
+        found.append(_Route(_str(http, "method"), _str(http, "path"), _str(entry, "effect"), by))
+    return found
+
+
+def _part(body: dict[str, Any]) -> tuple[KeptDocument, dict[str, Any] | None]:
+    """One part of a document's text, and the parameters its cut's ``continue`` reads on with, or None when the answer
+    is complete. Every part says ``complete`` at the minor this client states; one that does not is misshapen."""
+    part = KeptDocument(
+        document=_str(body, "document"),
+        length=_int(body, "length"),
+        start=_int(body, "start"),
+        end=_int(body, "end"),
+        text=_str(body, "text"),
+        mime_type=_str(body, "mime_type", nullable=True),
+        stamp=Stamp.read(_object(body, "stamp")),
+    )
+    if _bool(body, "complete"):
+        return part, None
+    for cut in _list(body, "cuts"):
+        onward = cut.get("continue") if isinstance(cut, dict) else None
+        if isinstance(onward, dict) and onward.get("action") == "document.get":
+            start = _int(_object(onward, "params"), "start")
+            # The next part starts where this one ended, and this one moved: anything else would join an overlap or a
+            # gap into a text that looks whole, or read on for ever.
+            if not (start == part.end and part.start < part.end < part.length):
+                raise Misshapen(f"a cut reads on from {start}, where its part is [{part.start}, {part.end})")
+            return part, {"start": start}
+    raise Misshapen("an incomplete document carries no cut that reads on")
 
 
 def _read(

@@ -124,7 +124,9 @@ def _strings(body: Any, name: str, *, optional: bool = False) -> list[str]:
 
 @dataclass(frozen=True)
 class Stamp:
-    """What every success response carries: the policy it was read under and the store state it saw or wrote."""
+    """What every success response carries: the policy it was read under and the store state it saw or wrote, the
+    viewer the call read as and the service's environment. The last two are sent from contract 1.6, the minor this client
+    states, so a stamp without either is misshapen."""
 
     policy: str | None
     policy_version: str | None
@@ -132,6 +134,8 @@ class Stamp:
     latest_store_state: int
     behind: bool
     contract: str
+    viewer: str
+    environment: str
 
     @classmethod
     def read(cls, body: dict[str, Any]) -> "Stamp":
@@ -142,6 +146,8 @@ class Stamp:
             latest_store_state=_int(body, "latest_store_state"),
             behind=_bool(body, "behind"),
             contract=_str(body, "contract"),
+            viewer=_str(body, "viewer"),
+            environment=_str(body, "environment"),
         )
 
 

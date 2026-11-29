@@ -1,6 +1,6 @@
 [project]
 name = "heresay-client"
-version = "0.6.0"
+version = "0.7.0"
 description = "Typed calls to a Heresay service, with the startup handshake"
 requires-python = ">=3.12"
 # The client is built against the wire contract alone and imports nothing from the service, so it can move into

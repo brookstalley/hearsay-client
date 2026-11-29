@@ -1,0 +1,30 @@
+# heresay-client changelog
+
+What each release changes for a caller. A release states one contract version (`CONTRACT_VERSION`); the service
+answers a client stating an earlier minor exactly as that minor promised, so a client is moved to a new release by
+choice, never by the service.
+
+## 0.7.0: contract 1.6
+
+The client states contract 1.6, which the service serves from v0.13.0. What a caller sees change:
+
+| Change | What a caller sees |
+|---|---|
+| The stamp names the viewer and the environment | `Stamp.viewer` (the viewer the call read as: on a tell, the caller's product) and `Stamp.environment` (the service's). A 1.6 service sends both; a stamp without either is `unexpected_response` |
+| A document is read in parts | `document()` with no `end` returns the whole text as before: from 1.6 the service answers one part of at most 20,000 UTF-8 bytes with a cut that reads on, and the client reads each part in turn, each from where the last ended; an answer whose parts do not join, or a part that does not say whether it is `complete`, is `unexpected_response`, never a text with a span missing or repeated. A call with `end` is one call, as before |
+| A refusal teaches | A refusal to a request stating 1.6 carries the valid values at each failing path, a correct call of the operation, and for some codes a typed `context`. `HeresayError.problem` is the problem object as the service sent it, so a caller can read them; `code` is still the contract |
+| The look-up's `as_of` is `valid_at` | A request stating 1.6 names the time a claim holds at `valid_at`, null only, and is refused `as_of`. The client's `lookup()` sends neither |
+| Names take a grammar | A relation's name is `[a-z][a-z0-9_]*` and an identifier scheme `[a-z][a-z0-9_-]*`, optionally after a namespace and a colon; a request stating 1.6 that sends one outside it is refused `invalid_field` at its path. Every name Discodon sends today is in its grammar |
+| Any operation by name | `call(operation, **params)` calls any operation the service serves to the key, reading where it is served from the catalogue (`operation.list`), with a fresh `Idempotency-Key` for a write under one unless `idempotency_key` is given, and returns the body as sent, a proposal's 202 included. Parameters are keywords, a mapping, or both, so any name can be one. A call is tried again only when it is a read or a write idempotent by key or by content. A name no operation has is `unknown_operation`, with the service's problem object and its nearest names; an operation the key may not call is `operation_not_allowed`. A path parameter that is missing or empty (`missing_path_parameter`), or `.` or `..` (`invalid_path_parameter`), and an `idempotency_key` given to an operation not idempotent by key (`idempotency_key_not_taken`), are refused before anything is sent, as are the two names above: each says `reached` False. A catalogue answer that does not match the contract is `unexpected_response`. A null is left out of a query |
+
+The typed methods are otherwise unchanged.
+
+**Adopt 0.7.0 only once the service you call serves 1.6.** The client refuses at start-up a service whose newest
+minor is older than its own (`ContractMismatchError`, code `contract_unsupported`), and a consumer refused there makes
+no call: production serves 1.6 from v0.13.0. The error carries `client_contract` (1.6), `served_newest` (the service's
+newest minor of this major, or None) and `served` (every version its handshake lists). If the service is rolled back
+to one serving only 1.5, move back to 0.6.0 first.
+
+## 0.6.0
+
+The client of the renamed service (`heresay-client`), stating contract 1.5.
