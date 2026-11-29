@@ -28,6 +28,7 @@ import httpx
 from heresay_client.lookup import LookedUp, Lookup
 from heresay_client.types import (
     AboutTold,
+    CurationEntry,
     CurationLoaded,
     CurationTerm,
     CurationToken,
@@ -67,7 +68,7 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 #: The contract version this client is built against. It is sent on every call but the handshake.
-CONTRACT_VERSION = "1.6"
+CONTRACT_VERSION = "1.7"
 
 CONTRACT_HEADER = "Heresay-Contract"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
@@ -290,6 +291,11 @@ def _told_id(body: dict[str, Any], name: str) -> str | None:
     return value
 
 
+def fresh_idempotency_key() -> str:
+    """A fresh ``Idempotency-Key``, a random UUID: what the client sends a write by key when its caller gives none."""
+    return str(uuid.uuid4())
+
+
 def _retry_after(response: httpx.Response) -> float:
     value = response.headers.get("retry-after")
     try:
@@ -308,6 +314,10 @@ class HeresayClient:
     :param retry: how failed idempotent calls are tried again
     :param timeout: seconds before a call with no answer fails, sent with every call, whichever HTTP client is used
     :param sleep: how the client waits between retries
+    :param jitter_draw: a number in [0, 1) for each retry, which scales the policy's ``jitter``; a random draw unless
+        given
+    :param idempotency_keys: makes the key a write by key is sent when its caller gives none; a random UUID unless
+        given
     """
 
     def __init__(
@@ -320,6 +330,8 @@ class HeresayClient:
         retry: RetryPolicy | None = None,
         timeout: float = 10.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        jitter_draw: Callable[[], float] = random.random,
+        idempotency_keys: Callable[[], str] = fresh_idempotency_key,
     ) -> None:
         self._owns_http = http is None
         self._http = http if http is not None else httpx.AsyncClient()
@@ -329,6 +341,8 @@ class HeresayClient:
         self._environment = environment
         self._retry = retry or RetryPolicy()
         self._sleep = sleep
+        self._jitter_draw = jitter_draw
+        self._idempotency_keys = idempotency_keys
         self.handshake: Handshake | None = None
         # Each operation's catalogue entry, read once: where it is served and how a retry of it is answered.
         self._catalogued: dict[str, _Route] = {}
@@ -412,16 +426,22 @@ class HeresayClient:
     # --- Curation --------------------------------------------------------------------------------------------------
 
     async def load_curation(
-        self, digest: str, terms: Sequence[CurationTerm], tokens: Sequence[CurationToken] = ()
+        self,
+        digest: str,
+        terms: Sequence[CurationTerm],
+        tokens: Sequence[CurationToken] = (),
+        structure: Sequence[CurationEntry] = (),
     ) -> CurationLoaded:
-        """Load the curation files' vocabulary (operator key only): every term and token the files declare, each meaning
-        line as its SHA-256, and ``digest``, the files' own (``sha256:`` and 64 hex digits), which the loader's reader
-        takes as its version. What the files no longer hold is withdrawn, so a load is the whole of the curation. A
-        load changing nothing writes nothing and answers ``unchanged``; the call is idempotent, so a retry is safe."""
+        """Load the curation files' vocabulary (operator key only): every term, token and entry of the kinds' structure
+        the files declare, each meaning line as its SHA-256, and ``digest``, the files' own (``sha256:`` and 64 hex
+        digits), which the loader's reader takes as its version. What the files no longer hold is withdrawn, a token's
+        display name and a structure entry included, so a load is the whole of the curation. A load changing nothing
+        writes nothing and answers ``unchanged``; the call is idempotent, so a retry is safe."""
         body = {
             "digest": digest,
             "terms": [term.wire() for term in terms],
             "tokens": [token.wire() for token in tokens],
+            "structure": [entry.wire() for entry in structure],
         }
         answer = await self._request("POST", "/curation/load", json=body)
         return _shaped("POST /curation/load", answer, CurationLoaded.read)
@@ -529,7 +549,7 @@ class HeresayClient:
 
     async def _tell(self, path: str, body: dict[str, Any], idempotency_key: str | None) -> _Answer:
         # One key for every attempt, so a retry after a lost answer is replayed rather than written twice.
-        key = idempotency_key or str(uuid.uuid4())
+        key = idempotency_key or self._idempotency_keys()
         return await self._request("POST", path, json=body, headers={IDEMPOTENCY_HEADER: key})
 
     # --- Look-ups --------------------------------------------------------------------------------------------------
@@ -678,7 +698,7 @@ class HeresayClient:
             path = path.replace(f"{{{variable}}}", quote(str(value), safe=""))
         headers = {}
         if route.by == "key":
-            headers[IDEMPOTENCY_HEADER] = idempotency_key or str(uuid.uuid4())
+            headers[IDEMPOTENCY_HEADER] = idempotency_key or self._idempotency_keys()
         elif idempotency_key is not None:
             # A key the operation does not take would be dropped, and a retry under it would guard nothing.
             raise HeresayError(
@@ -790,7 +810,7 @@ class HeresayClient:
             if not (idempotent and again and attempt < len(self._retry.waits)):
                 raise failure
             retried_internal = retried_internal or failure.code == "internal"
-            wait = self._retry.waits[attempt] * (1 + random.uniform(0, self._retry.jitter))
+            wait = self._retry.waits[attempt] * (1 + self._retry.jitter * self._jitter_draw())
             wait = max(wait, _retry_after(response))
             log.warning(
                 "Heresay %s %s failed with %s (request %s); trying again in %.2f s",

@@ -125,8 +125,8 @@ def _strings(body: Any, name: str, *, optional: bool = False) -> list[str]:
 @dataclass(frozen=True)
 class Stamp:
     """What every success response carries: the policy it was read under and the store state it saw or wrote, the
-    viewer the call read as and the service's environment. The last two are sent from contract 1.6, the minor this client
-    states, so a stamp without either is misshapen."""
+    viewer the call read as and the service's environment. The last two are sent from contract 1.6, and this client
+    states a later minor, so a stamp without either is misshapen."""
 
     policy: str | None
     policy_version: str | None
@@ -278,8 +278,8 @@ class Identifier:
 
 @dataclass(frozen=True)
 class EntityTerm:
-    """An entity, named by its ``en_`` id or by typed identifiers, exactly one. At contract 1.5, which this client
-    states, identifiers resolve through curated schemes: one in a scheme curation flags "names one" (a MusicBrainz
+    """An entity, named by its ``en_`` id or by typed identifiers, exactly one. From contract 1.5, and so at the
+    minor this client states, identifiers resolve through curated schemes: one in a scheme curation flags "names one" (a MusicBrainz
     recording) meets the entity a world claim gives it, one in a curated scheme without the flag (an ISRC) joins
     nothing and is only claimed, and one in the product's own scheme meets the entity this product's own claims give
     it. Where none matches, a new entity is minted."""
@@ -635,7 +635,8 @@ class Mention:
     """The words a statement uses for an entity: a ``span`` of the document, or in a product statement the reader's
     own ``words``, exactly one. ``role`` is ``subject``, ``object`` or ``qualifier``, the place a term naming it by
     ``ref`` takes. Its entity is the one ``entity`` names, else the one its ``identifiers`` name (through curated
-    schemes), else a new one."""
+    schemes), else a new one. ``kind`` names the curated kind the reader says that entity is (contract 1.7): the
+    service states it as a kind claim made by the document."""
 
     ref: str
     role: str
@@ -643,6 +644,7 @@ class Mention:
     words: str | None = None
     entity: str | None = None
     identifiers: tuple[Identifier, ...] = ()
+    kind: str | None = None
 
     def __post_init__(self) -> None:
         if (self.span is None) == (self.words is None):
@@ -660,6 +662,8 @@ class Mention:
             body["entity"] = self.entity
         if self.identifiers:
             body["identifiers"] = [identifier.wire() for identifier in self.identifiers]
+        if self.kind is not None:
+            body["kind"] = {"sort": "kind", "name": self.kind}
         return body
 
 
@@ -1081,39 +1085,78 @@ class CurationTerm:
 @dataclass(frozen=True)
 class CurationToken:
     """A source's token in a curated token scheme, mapped to the ``role`` or ``kind`` ``maps_to`` names as
-    ``(sort, name)``, or to none when it is known and not yet mapped."""
+    ``(sort, name)``, or to none when it is known and not yet mapped. ``display_name`` is the source's own word for
+    the token and the language it is in, ``(name, lang)`` (contract 1.7): shown in its place, never matched. A load is
+    whole for names, so a token sent with none has none."""
 
     scheme: str
     token: str
     maps_to: tuple[str, str] | None = None
+    display_name: tuple[str, str] | None = None
 
     def wire(self) -> dict[str, Any]:
-        body: dict[str, Any] = {"scheme": self.scheme, "token": self.token, "maps_to": None}
+        body: dict[str, Any] = {"scheme": self.scheme, "token": self.token, "maps_to": None, "display_name": None}
         if self.maps_to is not None:
             body["maps_to"] = {"sort": self.maps_to[0], "name": self.maps_to[1]}
+        if self.display_name is not None:
+            body["display_name"] = {"name": self.display_name[0], "lang": self.display_name[1]}
         return body
 
 
 @dataclass(frozen=True)
+class CurationEntry:
+    """An entry of the kinds' structure (contract 1.7): ``kind`` lies within ``within``, or the two kinds of
+    ``disjoint`` are never both of one thing. Exactly one form. A load is whole for the structure, so an entry in
+    force that a load does not send is withdrawn."""
+
+    kind: str | None = None
+    within: str | None = None
+    disjoint: tuple[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if (self.disjoint is None) == (self.kind is None or self.within is None) or (self.kind is None) != (
+            self.within is None
+        ):
+            raise ValueError("an entry is a kind within another, or two kinds disjoint, exactly one")
+
+    def wire(self) -> dict[str, Any]:
+        if self.disjoint is not None:
+            return {"disjoint": list(self.disjoint)}
+        return {"kind": self.kind, "within": self.within}
+
+    @classmethod
+    def read(cls, body: dict[str, Any]) -> "CurationEntry":
+        if "disjoint" in body:
+            pair = _list(body, "disjoint")
+            if len(pair) != 2 or not all(isinstance(kind, str) for kind in pair):
+                raise Misshapen("'disjoint' is two kinds")
+            return cls(disjoint=(pair[0], pair[1]))
+        return cls(kind=_str(body, "kind"), within=_str(body, "within"))
+
+
+@dataclass(frozen=True)
 class CurationChange:
-    """One term or token a load wrote: a term by ``sort`` and ``name``, a token by ``scheme`` and ``token`` (and, once
-    mapped, the ``maps_to`` it was mapped to)."""
+    """One term or token a load wrote: a term by ``sort`` and ``name``, a token by ``scheme`` and ``token`` (and the
+    ``maps_to`` and ``display_name`` the load gave it, where it gave them)."""
 
     sort: str | None = None
     name: str | None = None
     scheme: str | None = None
     token: str | None = None
     maps_to: tuple[str, str] | None = None
+    display_name: tuple[str, str] | None = None
 
     @classmethod
     def read(cls, body: dict[str, Any]) -> "CurationChange":
         target = _object(body, "maps_to", nullable=True) if "maps_to" in body else None
+        named = _object(body, "display_name", nullable=True) if "display_name" in body else None
         return cls(
             sort=_str(body, "sort", nullable=True, optional=True),
             name=_str(body, "name", nullable=True, optional=True),
             scheme=_str(body, "scheme", nullable=True, optional=True),
             token=_str(body, "token", nullable=True, optional=True),
             maps_to=None if target is None else (_str(target, "sort"), _str(target, "name")),
+            display_name=None if named is None else (_str(named, "name"), _str(named, "lang")),
         )
 
 
@@ -1134,13 +1177,20 @@ class CurationLoaded:
     mapped: tuple[CurationChange, ...]
     remapped: tuple[CurationChange, ...]
     unmapped: tuple[CurationChange, ...]
+    named: tuple[CurationChange, ...]
+    renamed: tuple[CurationChange, ...]
+    unnamed: tuple[CurationChange, ...]
     tokens_unchanged: int
+    structure_declared: tuple[CurationEntry, ...]
+    structure_withdrawn: tuple[CurationEntry, ...]
+    structure_unchanged: int
     stamp: Stamp
 
     @classmethod
     def read(cls, body: dict[str, Any]) -> "CurationLoaded":
         terms = _object(body, "terms")
         tokens = _object(body, "tokens")
+        structure = _object(body, "structure")
 
         def changes(parent: dict[str, Any], name: str) -> tuple[CurationChange, ...]:
             return tuple(CurationChange.read(item) for item in _list(parent, name))
@@ -1158,6 +1208,12 @@ class CurationLoaded:
             mapped=changes(tokens, "mapped"),
             remapped=changes(tokens, "remapped"),
             unmapped=changes(tokens, "unmapped"),
+            named=changes(tokens, "named"),
+            renamed=changes(tokens, "renamed"),
+            unnamed=changes(tokens, "unnamed"),
             tokens_unchanged=_int(tokens, "unchanged"),
+            structure_declared=tuple(CurationEntry.read(item) for item in _list(structure, "declared")),
+            structure_withdrawn=tuple(CurationEntry.read(item) for item in _list(structure, "withdrawn")),
+            structure_unchanged=_int(structure, "unchanged"),
             stamp=Stamp.read(_object(body, "stamp")),
         )

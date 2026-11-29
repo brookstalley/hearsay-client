@@ -4,6 +4,26 @@ What each release changes for a caller. A release states one contract version (`
 answers a client stating an earlier minor exactly as that minor promised, so a client is moved to a new release by
 choice, never by the service.
 
+## 0.8.0: contract 1.7
+
+The client states contract 1.7. What a caller sees change:
+
+| Change | What a caller sees |
+|---|---|
+| A token's display name on a curation load | `CurationToken.display_name`, `(name, lang)` or None: the source's own word for the token, shown in its place and never matched. A load is whole for names: a token sent with none has none, and a name in force for it is withdrawn. `CurationLoaded` lists `named`, `renamed` and `unnamed` tokens, and a `CurationChange` carries the `display_name` the load gave its token |
+| The kinds' structure on a curation load | `load_curation(..., structure=[CurationEntry(...)])`: each entry a kind within another (`kind`, `within`) or two kinds disjoint (`disjoint`), exactly one form. A load is whole for the structure: an entry in force that it does not send is withdrawn, so a load sent with none withdraws every entry. `CurationLoaded` reads `structure_declared`, `structure_withdrawn` and `structure_unchanged` |
+| A mention's kind on a tell | `Mention.kind`, the curated kind the reader says the mention's entity is: the service states it as a kind claim made by the document. A kind not in force, or a store with no `has_kind`, is refused `not_found` at the mention's `kind`. A mention without `kind` is sent as before |
+| The jitter and the fresh key can be given | `HeresayClient` takes `jitter_draw` (a number in [0, 1) for each retry, scaled by `RetryPolicy.jitter`) and `idempotency_keys` (makes the key a write by key is sent when none is given). Left out, they are `random.random` and `fresh_idempotency_key` (a random UUID), so a caller that gives neither sees no change |
+
+The other typed methods are unchanged, and nothing a 0.7.0 caller sent is sent otherwise but `load_curation`'s body,
+which now carries `display_name` on each token and `structure`.
+
+**Adopt 0.8.0 only once the service you call serves 1.7.** The client refuses at start-up a service whose newest
+minor is older than its own (`ContractMismatchError`, code `contract_unsupported`). If the service is rolled back to
+one serving only 1.6, move back to 0.7.0 first. A curation load from 0.8.0 is whole for names and structure: loading
+files that hold none withdraws the names and entries in force. A load from 0.7.0 leaves the names in force as they
+are, but those of a token scheme it withdraws, which go with the scheme.
+
 ## 0.7.0: contract 1.6
 
 The client states contract 1.6, which the service serves from v0.13.0. What a caller sees change:
