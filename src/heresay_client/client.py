@@ -67,8 +67,10 @@ log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+#: The header a destructive call states the preview digest it may act on in.
+EXPECT_PREVIEW_HEADER = "Heresay-Expect-Preview"
 #: The contract version this client is built against. It is sent on every call but the handshake.
-CONTRACT_VERSION = "1.7"
+CONTRACT_VERSION = "1.9"
 
 CONTRACT_HEADER = "Heresay-Contract"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
@@ -308,7 +310,9 @@ class HeresayClient:
     """Typed calls to one Heresay service, as one product (the key names it).
 
     :param base_url: the service's address
-    :param key: the product's bearer key
+    :param key: the bearer the client presents: a product's key, a personal token, or a function called for each
+        request, and again for each retry of one, that gives one (the admin's assertion of a signed-in person, which
+        the service accepts once)
     :param environment: the environment this client is configured for; a service in another one is refused
     :param http: an HTTP client to call through; one is made, and closed with this client, when none is given
     :param retry: how failed idempotent calls are tried again
@@ -323,7 +327,7 @@ class HeresayClient:
     def __init__(
         self,
         base_url: str,
-        key: str,
+        key: str | Callable[[], str],
         *,
         environment: str,
         http: httpx.AsyncClient | None = None,
@@ -337,7 +341,7 @@ class HeresayClient:
         self._http = http if http is not None else httpx.AsyncClient()
         self._timeout = timeout
         self._base_url = base_url.rstrip("/")
-        self._authorization = {"Authorization": f"Bearer {key}"}
+        self._bearer: Callable[[], str] = key if callable(key) else (lambda: key)
         self._environment = environment
         self._retry = retry or RetryPolicy()
         self._sleep = sleep
@@ -558,9 +562,7 @@ class HeresayClient:
         self, url: str, *, limit: int | None = None, min_store_state: int | None = None, on_behind: str | None = None
     ) -> UrlSeen:
         """Q1: the world's witnesses of ``url`` and this product's own fetches of it, newest first."""
-        answer = await self._request(
-            "POST", "/lookup/url", json=_read({"url": url}, limit, min_store_state, on_behind)
-        )
+        answer = await self._request("POST", "/lookup/url", json=_read({"url": url}, limit, min_store_state, on_behind))
         return _shaped(
             "POST /lookup/url",
             answer,
@@ -606,9 +608,7 @@ class HeresayClient:
         answer = await self._request(
             "POST",
             "/lookup/search",
-            json=_read(
-                {"provider": provider, "query": query, "scope": dict(scope)}, limit, min_store_state, on_behind
-            ),
+            json=_read({"provider": provider, "query": query, "scope": dict(scope)}, limit, min_store_state, on_behind),
         )
         return _shaped(
             "POST /lookup/search",
@@ -664,6 +664,7 @@ class HeresayClient:
         /,
         *,
         idempotency_key: str | None = None,
+        expect_preview: str | None = None,
         **keywords: Any,
     ) -> dict[str, Any]:
         """Call any operation the service serves to this key, by name, with its parameters as a mapping, as keywords,
@@ -697,6 +698,9 @@ class HeresayClient:
                 )
             path = path.replace(f"{{{variable}}}", quote(str(value), safe=""))
         headers = {}
+        if expect_preview is not None:
+            # The digest of the preview the caller showed, which a destructive act refuses to act past when it moved.
+            headers[EXPECT_PREVIEW_HEADER] = expect_preview
         if route.by == "key":
             headers[IDEMPOTENCY_HEADER] = idempotency_key or self._idempotency_keys()
         elif idempotency_key is not None:
@@ -726,7 +730,9 @@ class HeresayClient:
         """
         if operation not in self._catalogued:
             try:
-                answer = await self._request("POST", "/operation/list", json={"operations": [operation], "detail": "full"})
+                answer = await self._request(
+                    "POST", "/operation/list", json={"operations": [operation], "detail": "full"}
+                )
             except HeresayError as error:
                 if error.code == "invalid_field" and error.errors[:1] == [("operations[0]", "invalid_field")]:
                     raise HeresayError(
@@ -770,16 +776,19 @@ class HeresayClient:
         """
         if contract and self.handshake is None:
             raise RuntimeError("call connect() first: the handshake checks the service before any data call")
-        sent = dict(self._authorization)
+        base: dict[str, str] = {}
         if contract:
-            sent[CONTRACT_HEADER] = CONTRACT_VERSION
-        sent.update(headers or {})
+            base[CONTRACT_HEADER] = CONTRACT_VERSION
+        base.update(headers or {})
         url = f"{self._base_url}{path}"
         retried_internal = False
         attempt = 0
         # Whether any attempt so far may have reached the service, which a later attempt's failure does not undo.
         reached = False
         while True:
+            # The bearer is asked for on every attempt: a bearer function's credential may be good for one request
+            # alone (the admin's assertion of a person, which the service accepts once).
+            sent = {"Authorization": f"Bearer {self._bearer()}", **base}
             try:
                 response = await self._http.request(
                     method, url, json=json, params=params, headers=sent, timeout=self._timeout

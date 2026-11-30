@@ -4,6 +4,29 @@ What each release changes for a caller. A release states one contract version (`
 answers a client stating an earlier minor exactly as that minor promised, so a client is moved to a new release by
 choice, never by the service.
 
+## 0.9.0: contract 1.9
+
+The client states contract 1.9. 1.8 added the operations `token.list`, `token.mint`, `token.revoke`, `act.list` and
+`act.get`; 1.9 adds `term.list`, `term.get`, `curation.check`, `curation.inbox`, `product.list`, `key.list`,
+`store.figures`, `schema.get`, `usage.figures`, `usage.failures`, `activity.figures`, `run.get`, `run.list` and
+`intake.figures`, and `from: "release"` on `curation.load`. The client has no typed method for any of them: `call` reaches each by name. What a caller sees
+change:
+
+| Change | What a caller sees |
+|---|---|
+| The bearer can be a function | `HeresayClient`'s `key` may be a function called for each request, and again for each retry of one, which gives the bearer to send: the admin presents a fresh 60-second assertion of the signed-in person on every attempt this way, since the service accepts each once. A string is sent as before |
+| A destructive act can be held to its preview | `call(..., expect_preview=digest)` sends the digest of the preview the caller showed as `Heresay-Expect-Preview`, which a destructive act refuses to act past when what it previewed has moved. Not sending it changes nothing |
+| `curation.load` takes `from: "release"` | `call("curation.load", **{"from": "release"})` loads the curation directory the running service ships. A request stating 1.8 or earlier is refused `from` as `unknown_field`. `load_curation` sends the body as before |
+
+The typed methods are unchanged, and nothing a 0.8.0 caller sent is sent otherwise but the contract header, which
+states 1.9.
+
+**Adopt 0.9.0 only once the service you call serves 1.9, and it is published only then.** The client refuses at
+start-up a service whose newest minor is older than its own (`ContractMismatchError`, code `contract_unsupported`,
+with `client_contract` 1.9 and `served_newest` the service's): v0.16.0, which serves 1.8, is refused, and a consumer
+refused there makes no call. If the service is rolled back to one serving only 1.8, move back to 0.8.0 first, which
+states 1.7 and is served by 1.8 and 1.9 alike.
+
 ## 0.8.0: contract 1.7
 
 The client states contract 1.7. What a caller sees change:
