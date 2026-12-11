@@ -26,6 +26,8 @@ from urllib.parse import quote
 import httpx
 
 from heresay_client.lookup import LookedUp, Lookup
+from heresay_client.reached import ReadingReached
+from heresay_client.said import SaidPage
 from heresay_client.types import (
     AboutTold,
     CurationEntry,
@@ -38,6 +40,8 @@ from heresay_client.types import (
     KeptDocument,
     Misshapen,
     MyFetch,
+    PartsHeld,
+    PartTold,
     Reader,
     ReaderRelay,
     ReaderStatement,
@@ -47,6 +51,7 @@ from heresay_client.types import (
     SearchesSeen,
     SearchTold,
     SeenSearch,
+    Segment,
     ServedContract,
     Stamp,
     StatementsTold,
@@ -71,6 +76,14 @@ T = TypeVar("T")
 EXPECT_PREVIEW_HEADER = "Heresay-Expect-Preview"
 #: The contract version this client is built against. It is sent on every call but the handshake.
 CONTRACT_VERSION = "1.9"
+#: The contract version the calls of a document told in parts state, each for itself: ``tell_part``, ``part_held``,
+#: and a ``tell_fetch`` naming a root. Every other call states :data:`CONTRACT_VERSION`, so nothing else a caller sends
+#: changes, and a service serving no 1.34 is refused only these.
+PARTS_CONTRACT = "1.34"
+#: The contract version of the claims flow, stated by each call that uses it: a tell carrying a ``run``,
+#: ``lookup_said`` and ``reading_reached``. A tell without a run states :data:`CONTRACT_VERSION` as before, and a
+#: service serving no 1.42 is refused only these.
+CLAIMS_CONTRACT = "1.42"
 
 CONTRACT_HEADER = "Heresay-Contract"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
@@ -99,6 +112,9 @@ class HeresayError(Exception):
     :ivar timed_out: whether the last attempt passed the client's timeout, at any step: connecting, sending or waiting
         for the answer (with ``reached`` True, it is the answer that did not come in time)
     :ivar problem: the service's problem object as it came, for a refusal the service answered; None otherwise
+    :ivar retry_after: the seconds the answer's ``Retry-After`` header asked the caller to wait before sending the call
+        again; None when the answer named none (or no answer came). The client's own retries already wait at least this
+        long; a caller that makes no retries of its own (``RetryPolicy(waits=())``) reads it here
     """
 
     def __init__(
@@ -114,6 +130,7 @@ class HeresayError(Exception):
         reached: bool = True,
         timed_out: bool = False,
         problem: dict[str, Any] | None = None,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
@@ -125,6 +142,7 @@ class HeresayError(Exception):
         self.reached = reached
         self.timed_out = timed_out
         self.problem = problem
+        self.retry_after = retry_after
 
 
 class ContractMismatchError(HeresayError):
@@ -226,6 +244,7 @@ def _problem(response: httpx.Response) -> HeresayError:
     except ValueError:
         body = None
     gateway = response.status_code in (502, 503, 504)
+    asked = _asked_wait(response)
     if not isinstance(body, dict) or "code" not in body:
         # Not the service's answer, such as a proxy's page. A gateway failure may pass; anything else is not ours.
         return HeresayError(
@@ -234,6 +253,7 @@ def _problem(response: httpx.Response) -> HeresayError:
             status=response.status_code,
             retryable=gateway,
             request_id=response.headers.get("request-id"),
+            retry_after=asked,
         )
     try:
         return HeresayError(
@@ -245,6 +265,7 @@ def _problem(response: httpx.Response) -> HeresayError:
             request_id=_str(body, "request_id", nullable=True, optional=True),
             errors=[(_str(error, "path"), _str(error, "code")) for error in _list(body, "errors", optional=True)],
             problem=body,
+            retry_after=asked,
         )
     except Misshapen as error:
         return HeresayError(
@@ -253,6 +274,7 @@ def _problem(response: httpx.Response) -> HeresayError:
             status=response.status_code,
             retryable=gateway,
             request_id=response.headers.get("request-id"),
+            retry_after=asked,
         )
 
 
@@ -299,11 +321,17 @@ def fresh_idempotency_key() -> str:
 
 
 def _retry_after(response: httpx.Response) -> float:
+    asked = _asked_wait(response)
+    return 0.0 if asked is None else asked
+
+
+def _asked_wait(response: httpx.Response) -> float | None:
+    """The seconds an answer's ``Retry-After`` asks for, or None when it names none in seconds."""
     value = response.headers.get("retry-after")
     try:
-        return max(0.0, float(value)) if value is not None else 0.0
+        return max(0.0, float(value)) if value is not None else None
     except ValueError:
-        return 0.0
+        return None
 
 
 class HeresayClient:
@@ -455,7 +483,8 @@ class HeresayClient:
     async def tell_utterance(self, utterance: Utterance, *, idempotency_key: str | None = None) -> UtteranceTold:
         """Keep one aired segment with this product's own statements about it. Pass the segment's own stable id as
         ``idempotency_key``, so a backfill or a retry stores nothing twice."""
-        answer = await self._tell("/tell/utterance", utterance.wire(), idempotency_key)
+        stating = None if utterance.run is None else self._stating(CLAIMS_CONTRACT)
+        answer = await self._tell("/tell/utterance", utterance.wire(), idempotency_key, stating=stating)
         return _shaped(
             "POST /tell/utterance",
             answer,
@@ -470,9 +499,23 @@ class HeresayClient:
 
     # --- Tells -----------------------------------------------------------------------------------------------------
 
-    async def tell_fetch(self, fetch: Fetch, *, idempotency_key: str | None = None) -> FetchTold:
-        """Keep a fetch. A retry, by this client or a caller passing the same key, stores nothing again."""
-        answer = await self._tell("/tell/fetch", fetch.wire(), idempotency_key)
+    async def tell_fetch(self, fetch: Fetch, *, idempotency_key: str | None = None, root: bool = False) -> FetchTold:
+        """Keep a fetch. A retry, by this client or a caller passing the same key, stores nothing again.
+
+        :param root: the fetch's ``document.sha256`` names the root of a document this product told in parts
+            (:meth:`tell_part`), which the service makes the document from: the call states :data:`PARTS_CONTRACT`,
+            the minor that names a root
+        :raises ContractMismatchError: ``root``, and the service serves no :data:`PARTS_CONTRACT`; or the fetch has a
+            ``run``, and the service serves no :data:`CLAIMS_CONTRACT`; nothing is sent
+        :raises ValueError: ``root``, and the fetch's document is not named by ``sha256`` alone
+        """
+        stating = None if fetch.run is None else self._stating(CLAIMS_CONTRACT)
+        if root:
+            if fetch.document is None or fetch.document.sha256 is None or fetch.document.text is not None:
+                raise ValueError("a fetch naming a root gives its document's sha256 alone")
+            # A run's minor is later than a root's, so a fetch with both states the run's.
+            stating = stating or self._stating(PARTS_CONTRACT)
+        answer = await self._tell("/tell/fetch", fetch.wire(), idempotency_key, stating=stating)
         return _shaped(
             "POST /tell/fetch",
             answer,
@@ -486,8 +529,12 @@ class HeresayClient:
         )
 
     async def tell_search(self, search: Search, *, idempotency_key: str | None = None) -> SearchTold:
-        """Keep a search with its results, including none."""
-        answer = await self._tell("/tell/search", search.wire(), idempotency_key)
+        """Keep a search with its results, including none. A search with a ``run`` states :data:`CLAIMS_CONTRACT`.
+
+        :raises ContractMismatchError: the search has a ``run``, and the service serves no 1.42; nothing is sent
+        """
+        stating = None if search.run is None else self._stating(CLAIMS_CONTRACT)
+        answer = await self._tell("/tell/search", search.wire(), idempotency_key, stating=stating)
         return _shaped(
             "POST /tell/search",
             answer,
@@ -551,10 +598,120 @@ class HeresayClient:
         answer = await self._tell("/tell/statements", body, idempotency_key)
         return _shaped("POST /tell/statements", answer, StatementsTold.read)
 
-    async def _tell(self, path: str, body: dict[str, Any], idempotency_key: str | None) -> _Answer:
+    async def _tell(
+        self, path: str, body: dict[str, Any], idempotency_key: str | None, *, stating: str | None = None
+    ) -> _Answer:
         # One key for every attempt, so a retry after a lost answer is replayed rather than written twice.
         key = idempotency_key or self._idempotency_keys()
-        return await self._request("POST", path, json=body, headers={IDEMPOTENCY_HEADER: key})
+        return await self._request("POST", path, json=body, headers={IDEMPOTENCY_HEADER: key}, stating=stating)
+
+    # --- A document in parts (contract 1.34) -------------------------------------------------------------------
+
+    async def tell_part(self, segments: Sequence[Segment]) -> PartTold:
+        """Keep one part of a document told in parts: its segments in order, its own text and the children it holds,
+        each child told before it. A part of text alone is a leaf. Telling a part again changes nothing, so a retry,
+        or a send stopped part way and resumed, keeps nothing twice; the answer's address is the service's own hash of
+        the text the part stands for, for the caller to compare with its own.
+
+        :raises ContractMismatchError: the service serves no :data:`PARTS_CONTRACT`; nothing is sent
+        """
+        stating = self._stating(PARTS_CONTRACT)
+        body = {"segments": [segment.wire() for segment in segments]}
+        answer = await self._request("POST", "/tell/part", json=body, stating=stating)
+        return _shaped("POST /tell/part", answer, PartTold.read)
+
+    async def part_held(
+        self, addresses: Sequence[str], *, min_store_state: int | None = None, on_behind: str | None = None
+    ) -> PartsHeld:
+        """Which of up to 100 part addresses this product told and the service still holds: asked before telling
+        them, so a resumed send tells only the rest. A part another product told is not held for this one.
+
+        :raises ContractMismatchError: the service serves no :data:`PARTS_CONTRACT`; nothing is sent
+        """
+        stating = self._stating(PARTS_CONTRACT)
+        body = _read({"addresses": list(addresses)}, None, min_store_state, on_behind)
+        answer = await self._request("POST", "/part/held", json=body, stating=stating)
+        return _shaped("POST /part/held", answer, PartsHeld.read)
+
+    # --- Who said it (contract 1.42) ------------------------------------------------------------------------------
+
+    async def lookup_said(
+        self,
+        *,
+        proposition: str | None = None,
+        source_event: str | None = None,
+        claimant_kind: str | None = None,
+        claimant: str | None = None,
+        reader: str | None = None,
+        run: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        store_state: int | None = None,
+        min_store_state: int | None = None,
+    ) -> SaidPage:
+        """Who said a proposition (``pr_``), or what was read from a told event (``st_`` of a fetch witness, a fetch
+        request or an utterance), or both: the proposition's statements read from that event. A page of up to 200
+        statements by position with the groups of its claimants; pass its ``next_cursor`` as ``cursor`` for the next.
+        ``run`` narrows to what this product's run read: a run never told answers nothing.
+
+        :raises ValueError: neither ``proposition`` nor ``source_event``; nothing is sent
+        :raises ContractMismatchError: the service serves no :data:`CLAIMS_CONTRACT`; nothing is sent
+        """
+        if proposition is None and source_event is None:
+            raise ValueError("lookup_said reads a proposition, a told event or both: name one")
+        stating = self._stating(CLAIMS_CONTRACT)
+        given = {
+            "proposition": proposition,
+            "source_event": source_event,
+            "claimant_kind": claimant_kind,
+            "claimant": claimant,
+            "reader": reader,
+            "run": run,
+            "limit": limit,
+            "cursor": cursor,
+            "store_state": store_state,
+            "min_store_state": min_store_state,
+        }
+        body = {name: value for name, value in given.items() if value is not None}
+        answer = await self._request("POST", "/lookup/said", json=body, stating=stating)
+        return _shaped("POST /lookup/said", answer, SaidPage.read)
+
+    async def reading_reached(self, store_state: int, *, run: str | None = None) -> ReadingReached:
+        """Whether Heresay has read everything this product told up to ``store_state``, the stamp's ``store_state`` of
+        its last tell: poll until ``reached``, or until the caller's own deadline, then pin ``reached_through`` and say
+        the read was incomplete. ``run`` narrows what is counted past ``reached_through`` to that run's units.
+
+        :raises ContractMismatchError: the service serves no :data:`CLAIMS_CONTRACT`; nothing is sent
+        :raises HeresayError: ``not_found`` at ``run``: this product told no fetch, search or utterance of the run by
+            ``store_state``, so a mistyped run is never answered as reached
+        """
+        stating = self._stating(CLAIMS_CONTRACT)
+        body: dict[str, Any] = {"store_state": store_state}
+        if run is not None:
+            body["run"] = run
+        answer = await self._request("POST", "/reading/reached", json=body, stating=stating)
+        return _shaped("POST /reading/reached", answer, ReadingReached.read)
+
+    def _stating(self, version: str) -> str:
+        """``version``, when the service's handshake serves it, for a call that states it rather than this client's
+        :data:`CONTRACT_VERSION`.
+
+        :raises ContractMismatchError: the service serves no minor of ``version``'s major as new as it; nothing is sent
+        :raises RuntimeError: no handshake yet
+        """
+        if self.handshake is None:
+            raise RuntimeError("call connect() first: the handshake checks the service before any data call")
+        major, minor = _version(version)
+        served = tuple(each.version for each in self.handshake.contracts)
+        if not any(_version(each)[0] == major and _version(each)[1] >= minor for each in served):
+            raise ContractMismatchError(
+                "contract_unsupported",
+                f"the service serves {', '.join(served) or 'nothing'}, and this call needs {version}",
+                client_contract=version,
+                served=served,
+                reached=False,
+            )
+        return version
 
     # --- Look-ups --------------------------------------------------------------------------------------------------
 
@@ -766,19 +923,21 @@ class HeresayClient:
         headers: dict[str, str] | None = None,
         contract: bool = True,
         idempotent: bool = True,
+        stating: str | None = None,
     ) -> _Answer:
         """One call, tried again on a retryable answer while the policy allows, when the call is idempotent. No
         answer at all is raised at once as ``unreachable``.
 
         A tell is idempotent through its key, and a read changes nothing, so every call the contract has today
         is; a call that is not must pass ``idempotent=False`` and is then tried once. An ``internal`` error is
-        tried again once, as the contract allows for idempotent calls.
+        tried again once, as the contract allows for idempotent calls. ``stating`` is the contract version the call
+        states in place of :data:`CONTRACT_VERSION`, checked against the handshake by :meth:`_stating`.
         """
         if contract and self.handshake is None:
             raise RuntimeError("call connect() first: the handshake checks the service before any data call")
         base: dict[str, str] = {}
         if contract:
-            base[CONTRACT_HEADER] = CONTRACT_VERSION
+            base[CONTRACT_HEADER] = stating or CONTRACT_VERSION
         base.update(headers or {})
         url = f"{self._base_url}{path}"
         retried_internal = False

@@ -346,6 +346,11 @@ class AboutItem:
         return {"relation": self.relation, "object": self.object.wire()}
 
 
+def _with_run(body: dict[str, Any], run: str | None) -> dict[str, Any]:
+    """A tell's body with its run, where it has one: a body without one is sent as it was before contract 1.42."""
+    return body if run is None else {**body, "run": run}
+
+
 @dataclass(frozen=True)
 class Utterance:
     """One aired segment, as ``POST /tell/utterance`` takes it. ``audience`` is ``world`` or ``product``, set from
@@ -361,19 +366,25 @@ class Utterance:
     said_in: EntityTerm | None = None
     on_behalf_of: EntityTerm | None = None
     about: tuple[AboutItem, ...] = ()
+    #: The run this belongs to, the product's own id for one task (contract 1.42): sent only when given, so a call
+    #: without one is sent as before.
+    run: str | None = None
 
     def wire(self) -> dict[str, Any]:
-        return {
-            "reader": self.reader,
-            "audience": self.audience,
-            "speaker": self.speaker.wire(),
-            "said_in": None if self.said_in is None else self.said_in.wire(),
-            "on_behalf_of": None if self.on_behalf_of is None else self.on_behalf_of.wire(),
-            "started_at": None if self.started_at is None else wire_time(self.started_at),
-            "ended_at": None if self.ended_at is None else wire_time(self.ended_at),
-            "text": self.text,
-            "about": [item.wire() for item in self.about],
-        }
+        return _with_run(
+            {
+                "reader": self.reader,
+                "audience": self.audience,
+                "speaker": self.speaker.wire(),
+                "said_in": None if self.said_in is None else self.said_in.wire(),
+                "on_behalf_of": None if self.on_behalf_of is None else self.on_behalf_of.wire(),
+                "started_at": None if self.started_at is None else wire_time(self.started_at),
+                "ended_at": None if self.ended_at is None else wire_time(self.ended_at),
+                "text": self.text,
+                "about": [item.wire() for item in self.about],
+            },
+            self.run,
+        )
 
 
 @dataclass(frozen=True)
@@ -448,8 +459,14 @@ class Fetch:
     etag: str | None = None
     last_modified: datetime | None = None
     document: Document | None = None
+    #: The run this belongs to, the product's own id for one task (contract 1.42): sent only when given, so a call
+    #: without one is sent as before.
+    run: str | None = None
 
     def wire(self) -> dict[str, Any]:
+        return _with_run(self._wire(), self.run)
+
+    def _wire(self) -> dict[str, Any]:
         return {
             "reader": self.reader,
             "witness_audience": self.witness_audience,
@@ -478,6 +495,57 @@ class FetchTold:
     document_new: bool | None
     replayed: bool
     stamp: Stamp
+
+
+@dataclass(frozen=True)
+class TextSegment:
+    """A part's own text, between its children (contract 1.34). A part of these alone is a leaf."""
+
+    text: str
+
+    def wire(self) -> dict[str, Any]:
+        return {"text": self.text}
+
+
+@dataclass(frozen=True)
+class ChildSegment:
+    """A child part a part holds, by its address: the hex SHA-256 of the text the child stands for (contract 1.34)."""
+
+    part: str
+
+    def wire(self) -> dict[str, Any]:
+        return {"part": self.part}
+
+
+#: One segment of a part, in order.
+type Segment = TextSegment | ChildSegment
+
+
+@dataclass(frozen=True)
+class PartTold:
+    """A kept part (contract 1.34): its address, the hex SHA-256 of the text it stands for, which the teller compares
+    with its own; its length in characters; and whether this product had not told it before."""
+
+    address: str
+    chars: int
+    new: bool
+    stamp: Stamp
+
+    @classmethod
+    def read(cls, body: dict[str, Any]) -> "PartTold":
+        return cls(_str(body, "address"), _int(body, "chars"), _bool(body, "new"), Stamp.read(_object(body, "stamp")))
+
+
+@dataclass(frozen=True)
+class PartsHeld:
+    """Which of the addresses asked after are parts this product told and the service still holds (contract 1.34)."""
+
+    held: list[str]
+    stamp: Stamp
+
+    @classmethod
+    def read(cls, body: dict[str, Any]) -> "PartsHeld":
+        return cls(_strings(body, "held"), Stamp.read(_object(body, "stamp")))
 
 
 @dataclass(frozen=True)
@@ -522,8 +590,14 @@ class Search:
     duration_ms: int | None = None
     error: str | None = None
     degradation: dict[str, Any] | None = None
+    #: The run this belongs to, the product's own id for one task (contract 1.42): sent only when given, so a call
+    #: without one is sent as before.
+    run: str | None = None
 
     def wire(self) -> dict[str, Any]:
+        return _with_run(self._wire(), self.run)
+
+    def _wire(self) -> dict[str, Any]:
         return {
             "reader": self.reader,
             "audience": "product",
