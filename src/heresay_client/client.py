@@ -16,6 +16,7 @@ import asyncio
 import logging
 import random
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from heresay_client.types import (
     CurationToken,
     Fetch,
     FetchTold,
+    FormalTold,
     Handshake,
     KeptDocument,
     Misshapen,
@@ -84,6 +86,15 @@ PARTS_CONTRACT = "1.34"
 #: ``lookup_said`` and ``reading_reached``. A tell without a run states :data:`CONTRACT_VERSION` as before, and a
 #: service serving no 1.42 is refused only these.
 CLAIMS_CONTRACT = "1.42"
+#: The contract version of a formal reading, stated by ``tell_formal`` and by a ``tell_fetch`` whose fetch says when
+#: its page was published as written. Every other call states what it did, and a service serving no 1.48 is refused
+#: only these.
+FORMAL_CONTRACT = "1.48"
+#: The contract version of an ask, stated by ``ask``: the first ask is served from 1.48, experimental.
+ASK_CONTRACT = "1.48"
+#: How long past an ask's deadline the client waits for its answer: the service answers by the deadline, and this
+#: allows for the network and the service's own work after it.
+ASK_GRACE_S = 2.0
 
 CONTRACT_HEADER = "Heresay-Contract"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
@@ -169,6 +180,26 @@ class ContractMismatchError(HeresayError):
         self.client_contract = client_contract
         self.served = served
         self.served_newest = served_newest
+
+
+class AnswerNotKeptError(HeresayError):
+    """An ask's key replayed with no answer: the service kept none under it. Its first request failed after the ask
+    was recorded, or answered after the time it was due by, so the service answered this retry with the key's replay
+    and no facts (``{"replayed": true, "stamp": ...}``). Nothing here is an answer: ask again under a new key (a new
+    call of :meth:`HeresayClient.ask`), which may answer from what the first stored.
+
+    ``code`` is ``answer_not_kept``, ``reached`` True, ``retryable`` False (not under the same key) and ``problem``
+    None, since the service answered 200; ``stamp`` is the replay's stamp as sent.
+    """
+
+    def __init__(self, stamp: dict[str, Any] | None, *, request_id: str | None = None) -> None:
+        super().__init__(
+            "answer_not_kept",
+            "the service kept no answer under this ask's key: ask again with a new key",
+            status=200,
+            request_id=request_id,
+        )
+        self.stamp = stamp
 
 
 @dataclass(frozen=True)
@@ -364,6 +395,7 @@ class HeresayClient:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter_draw: Callable[[], float] = random.random,
         idempotency_keys: Callable[[], str] = fresh_idempotency_key,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._owns_http = http is None
         self._http = http if http is not None else httpx.AsyncClient()
@@ -375,6 +407,7 @@ class HeresayClient:
         self._sleep = sleep
         self._jitter_draw = jitter_draw
         self._idempotency_keys = idempotency_keys
+        self._monotonic = monotonic
         self.handshake: Handshake | None = None
         # Each operation's catalogue entry, read once: where it is served and how a retry of it is answered.
         self._catalogued: dict[str, _Route] = {}
@@ -506,10 +539,14 @@ class HeresayClient:
             (:meth:`tell_part`), which the service makes the document from: the call states :data:`PARTS_CONTRACT`,
             the minor that names a root
         :raises ContractMismatchError: ``root``, and the service serves no :data:`PARTS_CONTRACT`; or the fetch has a
-            ``run``, and the service serves no :data:`CLAIMS_CONTRACT`; nothing is sent
+            ``run``, and the service serves no :data:`CLAIMS_CONTRACT`; or it has ``published``, and the service
+            serves no :data:`FORMAL_CONTRACT`; nothing is sent
         :raises ValueError: ``root``, and the fetch's document is not named by ``sha256`` alone
         """
         stating = None if fetch.run is None else self._stating(CLAIMS_CONTRACT)
+        if fetch.published is not None:
+            # The latest minor any of its fields needs: the published time's is later than a run's and a root's.
+            stating = self._stating(FORMAL_CONTRACT)
         if root:
             if fetch.document is None or fetch.document.sha256 is None or fetch.document.text is not None:
                 raise ValueError("a fetch naming a root gives its document's sha256 alone")
@@ -597,6 +634,42 @@ class HeresayClient:
         }
         answer = await self._tell("/tell/statements", body, idempotency_key)
         return _shaped("POST /tell/statements", answer, StatementsTold.read)
+
+    async def tell_formal(
+        self,
+        facts: Sequence[Mapping[str, Any]],
+        *,
+        reader: str,
+        source_event: str,
+        document: str,
+        audience: str = "world",
+        resolvers: Sequence[str] = (),
+        replaces: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> FormalTold:
+        """Keep one reader version's formal reading of one kept document (contract 1.48): its facts, 1 to 500, each
+        as ``docs/formal/FORMAT.md`` gives one and signed by the reader's version, which is its signature. The service
+        keeps them as passages and formal versions, and the facts as told beside them, all or none, and answers
+        every loss (:class:`LossTold`). ``resolvers`` are this product's reader versions that chose a name the facts
+        hold; ``replaces`` a reader version whose formal versions of the document this reading replaces. A retry with
+        the same key stores nothing again, and the same reading told again stores nothing new.
+
+        :raises ContractMismatchError: the service serves no :data:`FORMAL_CONTRACT`; nothing is sent
+        """
+        stating = self._stating(FORMAL_CONTRACT)
+        body: dict[str, Any] = {
+            "reader": reader,
+            "source_event": source_event,
+            "document": document,
+            "audience": audience,
+            "facts": [dict(fact) for fact in facts],
+        }
+        if resolvers:
+            body["resolvers"] = list(resolvers)
+        if replaces is not None:
+            body["replaces"] = replaces
+        answer = await self._tell("/tell/formal", body, idempotency_key, stating=stating)
+        return _shaped("POST /tell/formal", answer, FormalTold.read)
 
     async def _tell(
         self, path: str, body: dict[str, Any], idempotency_key: str | None, *, stating: str | None = None
@@ -691,6 +764,55 @@ class HeresayClient:
             body["run"] = run
         answer = await self._request("POST", "/reading/reached", json=body, stating=stating)
         return _shaped("POST /reading/reached", answer, ReadingReached.read)
+
+    # --- An ask (contract 1.48, experimental) ----------------------------------------------------------------------
+
+    async def ask(
+        self,
+        claim: str,
+        facts: Sequence[Mapping[str, Any]],
+        *,
+        deadline_ms: int | None = None,
+        run: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Ask whether the pages Heresay keeps support each fact of ``claim`` (``POST /ask/claim``): each fact
+        ``{"words": ..., "names": [...]}``, the names it is about as they are written. The answer is the service's JSON
+        as sent: for each fact the pages, sources and speakers that support and contradict it, with their evidence,
+        and the pages looked at, the policy and whether a bound or the deadline cut it (``complete``).
+
+        Every attempt shares one key, so a retry is answered as the first was and no judge is asked twice. A retry is
+        made only while the ask's deadline, ``deadline_ms`` (the service's default, three seconds, where None) and
+        :data:`ASK_GRACE_S` after it, allows it to be answered: one that could not be is not made, and the last
+        refusal is raised. Each attempt is bounded by what is left of that time.
+
+        :raises ContractMismatchError: the service serves no :data:`ASK_CONTRACT`; nothing is sent
+        :raises HeresayError: refused: ``asks_turned_off`` or ``ask_policy_missing`` (search instead),
+            ``ask_budget_spent`` (search instead; ``problem["context"]["returns_on"]`` says when the share is whole),
+            or ``idempotency_in_flight`` (the first attempt under the key is still answering). A first pass that
+            reached no judge is an answer, its pairs not judged ``judge_unavailable``.
+        :raises AnswerNotKeptError: the key replayed with no answer kept under it (``answer_not_kept``): ask again
+            with a new key
+        """
+        stating = self._stating(ASK_CONTRACT)
+        body: dict[str, Any] = {"claim": claim, "facts": [dict(fact) for fact in facts]}
+        if deadline_ms is not None:
+            body["deadline_ms"] = deadline_ms
+        if run is not None:
+            body["run"] = run
+        waited = (3_000 if deadline_ms is None else deadline_ms) / 1000 + ASK_GRACE_S
+        key = idempotency_key or self._idempotency_keys()
+        answer = await self._request(
+            "POST",
+            "/ask/claim",
+            json=body,
+            headers={IDEMPOTENCY_HEADER: key},
+            stating=stating,
+            until=self._monotonic() + waited,
+        )
+        if "facts" not in answer.body:
+            raise AnswerNotKeptError(answer.body.get("stamp"), request_id=answer.request_id)
+        return answer.body
 
     def _stating(self, version: str) -> str:
         """``version``, when the service's handshake serves it, for a call that states it rather than this client's
@@ -822,6 +944,7 @@ class HeresayClient:
         *,
         idempotency_key: str | None = None,
         expect_preview: str | None = None,
+        stating: str | None = None,
         **keywords: Any,
     ) -> dict[str, Any]:
         """Call any operation the service serves to this key, by name, with its parameters as a mapping, as keywords,
@@ -831,13 +954,27 @@ class HeresayClient:
         operation idempotent by key is sent ``idempotency_key``, or a fresh one, the same on every retry; a call is
         tried again on a retryable answer only when it is a read or idempotent (by key or by content), so a write that
         is neither is sent once. A parameter of null is not sent in a query, where it would be sent as empty text.
+        ``stating`` is the contract minor the call states in place of :data:`CONTRACT_VERSION` (``"1.14"`` for
+        ``term.list`` to answer a scheme's ``sources``, ``rank`` and ``hub`` and a relation's ``flags``), so a call
+        reaches the fields a newer minor added; the operation then answers as that minor promises. It is checked
+        against the handshake before anything is sent, as each typed call's own minor is; no operation takes a
+        parameter of that name, so it is never sent as one.
 
         :raises HeresayError: the service refused the call, with its problem object in ``problem``; or, the call not
             sent: ``unknown_operation`` for a name no operation has, with the service's problem object, whose
             ``errors[0].valid`` holds the nearest names; ``operation_not_allowed`` for an operation this key may not
             call; ``missing_path_parameter`` for a parameter its path names that is not given or is empty; and
-            ``invalid_path_parameter`` for one that is ``.`` or ``..``, which a URL would not keep as its own segment
+            ``invalid_path_parameter`` for one that is ``.`` or ``..``, which a URL would not keep as its own segment;
+            ``invalid_contract_version`` for a ``stating`` that is not ``MAJOR.MINOR``
+        :raises ContractMismatchError: ``contract_unsupported`` when ``stating`` names a minor the service serves no
+            minor as new as; nothing is sent
         """
+        if stating is not None and _VERSION.fullmatch(stating) is None:
+            # The caller's own argument, not the service's answer, so not Misshapen's unexpected_response.
+            raise HeresayError(
+                "invalid_contract_version", f"stating {stating!r} is not a MAJOR.MINOR contract version", reached=False
+            )
+        stated = None if stating is None else self._stating(stating)
         route = await self._route(operation)
         path = route.path
         sent = {**(params or {}), **keywords}
@@ -870,9 +1007,13 @@ class HeresayClient:
         idempotent = route.effect == "read" or route.by in ("key", "content")
         if route.method == "GET":
             query = {name: value for name, value in sent.items() if value is not None}
-            answer = await self._request(route.method, path, params=query, headers=headers, idempotent=idempotent)
+            answer = await self._request(
+                route.method, path, params=query, headers=headers, idempotent=idempotent, stating=stated
+            )
         else:
-            answer = await self._request(route.method, path, json=sent, headers=headers, idempotent=idempotent)
+            answer = await self._request(
+                route.method, path, json=sent, headers=headers, idempotent=idempotent, stating=stated
+            )
         return answer.body
 
     async def _route(self, operation: str) -> _Route:
@@ -924,6 +1065,7 @@ class HeresayClient:
         contract: bool = True,
         idempotent: bool = True,
         stating: str | None = None,
+        until: float | None = None,
     ) -> _Answer:
         """One call, tried again on a retryable answer while the policy allows, when the call is idempotent. No
         answer at all is raised at once as ``unreachable``.
@@ -931,7 +1073,9 @@ class HeresayClient:
         A tell is idempotent through its key, and a read changes nothing, so every call the contract has today
         is; a call that is not must pass ``idempotent=False`` and is then tried once. An ``internal`` error is
         tried again once, as the contract allows for idempotent calls. ``stating`` is the contract version the call
-        states in place of :data:`CONTRACT_VERSION`, checked against the handshake by :meth:`_stating`.
+        states in place of :data:`CONTRACT_VERSION`, checked against the handshake by :meth:`_stating`. ``until``, a
+        time of the client's ``monotonic`` clock, bounds every attempt by what is left of it, and no retry is made whose
+        wait would end past it.
         """
         if contract and self.handshake is None:
             raise RuntimeError("call connect() first: the handshake checks the service before any data call")
@@ -948,9 +1092,10 @@ class HeresayClient:
             # The bearer is asked for on every attempt: a bearer function's credential may be good for one request
             # alone (the admin's assertion of a person, which the service accepts once).
             sent = {"Authorization": f"Bearer {self._bearer()}", **base}
+            timeout = self._timeout if until is None else max(0.0, min(self._timeout, until - self._monotonic()))
             try:
                 response = await self._http.request(
-                    method, url, json=json, params=params, headers=sent, timeout=self._timeout
+                    method, url, json=json, params=params, headers=sent, timeout=timeout
                 )
             except httpx.TransportError as error:
                 # Not retried: a service that does not answer is failed at once, so the caller can carry on
@@ -980,6 +1125,9 @@ class HeresayClient:
             retried_internal = retried_internal or failure.code == "internal"
             wait = self._retry.waits[attempt] * (1 + self._retry.jitter * self._jitter_draw())
             wait = max(wait, _retry_after(response))
+            if until is not None and self._monotonic() + wait >= until:
+                # A retry that could not be answered in time is not made: the caller has its answer, a refusal, now.
+                raise failure
             log.warning(
                 "Heresay %s %s failed with %s (request %s); trying again in %.2f s",
                 method,

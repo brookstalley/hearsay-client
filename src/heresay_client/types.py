@@ -442,6 +442,20 @@ class Document:
 
 
 @dataclass(frozen=True)
+class Published:
+    """When a page says it was published, as written, and how precisely (contract 1.48): ``Published("2026-12-09",
+    "day")`` is a calendar date, never an instant. ``time`` is ``YYYY``, ``YYYY-MM``, ``YYYY-MM-DD`` or a time of day
+    with its UTC offset (``2026-12-09T10:30+01:00``); ``precision`` is ``year``, ``month``, ``day``, ``hour`` or
+    ``minute``, no finer than the time is written."""
+
+    time: str
+    precision: str
+
+    def wire(self) -> dict[str, Any]:
+        return {"time": self.time, "precision": self.precision}
+
+
+@dataclass(frozen=True)
 class Fetch:
     """One fetch, as ``POST /tell/fetch`` takes it. ``document`` is given exactly when ``outcome`` is ``read``."""
 
@@ -462,9 +476,13 @@ class Fetch:
     #: The run this belongs to, the product's own id for one task (contract 1.42): sent only when given, so a call
     #: without one is sent as before.
     run: str | None = None
+    #: When the page says it was published, as written (contract 1.48): sent only when given, so a fetch without it
+    #: is sent as before.
+    published: Published | None = None
 
     def wire(self) -> dict[str, Any]:
-        return _with_run(self._wire(), self.run)
+        body = _with_run(self._wire(), self.run)
+        return body if self.published is None else {**body, "published": self.published.wire()}
 
     def _wire(self) -> dict[str, Any]:
         return {
@@ -991,6 +1009,81 @@ class StatementsTold:
         cleared = isinstance(body, dict) and "statements" not in body and replayed is True
         return cls(
             statements=None if cleared else tuple(ReaderStatementTold.read(item) for item in _list(body, "statements")),
+            replayed=replayed,
+            stamp=Stamp.read(_object(body, "stamp")),
+        )
+
+
+@dataclass(frozen=True)
+class PassageTold:
+    """A passage a formal reading was read from: its key, its statement, and whether this tell wrote it."""
+
+    key: str
+    statement: str
+    new: bool
+
+    @classmethod
+    def read(cls, body: dict[str, Any]) -> "PassageTold":
+        return cls(_str(body, "key"), _str(body, "statement"), _bool(body, "new"))
+
+
+@dataclass(frozen=True)
+class FactTold:
+    """One fact of a formal reading, by its place among those sent and its own id: its formal version's statement,
+    or None where its passage was refused (a loss says why)."""
+
+    index: int
+    id: str
+    statement: str | None
+
+    @classmethod
+    def read(cls, body: dict[str, Any]) -> "FactTold":
+        return cls(_int(body, "index"), _str(body, "id"), _str(body, "statement", nullable=True))
+
+
+@dataclass(frozen=True)
+class LossTold:
+    """What of a fact the service could not hold: the fact's id, where in it (``path``), what was lost (``what``),
+    what became of it (``effect``) and why (``why``, such as ``not_a_span``, ``off_scale``, ``speakers_apart`` or
+    ``out_of_shape``). Each is text, never a closed list here: the service's format declares the kinds of loss, and a
+    kind added there reaches this client as it is."""
+
+    fact: str
+    path: str
+    what: str
+    effect: str
+    why: str
+
+    @classmethod
+    def read(cls, body: dict[str, Any]) -> "LossTold":
+        return cls(_str(body, "fact"), _str(body, "path"), _str(body, "what"), _str(body, "effect"), _str(body, "why"))
+
+
+@dataclass(frozen=True)
+class FormalTold:
+    """A kept formal reading (contract 1.48): its passages, each fact's formal version, the names written, what a
+    replaced reader version's reading of the document lost, and every loss. Each list is None only on a replay whose
+    first answer was cleared, as for :class:`FetchTold`."""
+
+    passages: tuple[PassageTold, ...] | None
+    facts: tuple[FactTold, ...] | None
+    names: tuple[str, ...] | None
+    withdrawn: tuple[str, ...] | None
+    losses: tuple[LossTold, ...] | None
+    replayed: bool
+    stamp: Stamp
+
+    @classmethod
+    def read(cls, body: dict[str, Any]) -> "FormalTold":
+        replayed = _bool(body, "replayed", optional=True, default=False)
+        if isinstance(body, dict) and "facts" not in body and replayed is True:
+            return cls(None, None, None, None, None, replayed, Stamp.read(_object(body, "stamp")))
+        return cls(
+            passages=tuple(PassageTold.read(item) for item in _list(body, "passages")),
+            facts=tuple(FactTold.read(item) for item in _list(body, "facts")),
+            names=tuple(_strings(body, "names")),
+            withdrawn=tuple(_strings(body, "withdrawn")),
+            losses=tuple(LossTold.read(item) for item in _list(body, "losses")),
             replayed=replayed,
             stamp=Stamp.read(_object(body, "stamp")),
         )

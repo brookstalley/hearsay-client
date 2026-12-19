@@ -1,10 +1,14 @@
 """A client for Heresay's wire contract. It imports nothing from the service and is built against the contract alone."""
 
 # prawduct:allow prawduct/test-scope -- the package's names are the client's public API, imported as heresay_client.X by every consumer
+from heresay_client.asked import record_line
 from heresay_client.client import (
+    ASK_CONTRACT,
     CLAIMS_CONTRACT,
     CONTRACT_VERSION,
+    FORMAL_CONTRACT,
     PARTS_CONTRACT,
+    AnswerNotKeptError,
     ContractMismatchError,
     HeresayClient,
     HeresayError,
@@ -41,11 +45,14 @@ from heresay_client.types import (
     Document,
     DocumentClaimant,
     EntityTerm,
+    FactTold,
     Fetch,
     FetchTold,
+    FormalTold,
     Handshake,
     Identifier,
     KeptDocument,
+    LossTold,
     Mention,
     MentionClaimant,
     MentionRef,
@@ -54,6 +61,8 @@ from heresay_client.types import (
     NamedTerm,
     PartsHeld,
     PartTold,
+    PassageTold,
+    Published,
     Reader,
     ReaderQualifier,
     ReaderRelay,
@@ -91,11 +100,14 @@ from heresay_client.types import (
 )
 
 __all__ = [
+    "ASK_CONTRACT",
     "CLAIMS_CONTRACT",
     "CONTRACT_VERSION",
+    "FORMAL_CONTRACT",
     "PARTS_CONTRACT",
     "AboutItem",
     "AboutTold",
+    "AnswerNotKeptError",
     "ChildSegment",
     "Claimant",
     "ClaimedStatement",
@@ -108,8 +120,10 @@ __all__ = [
     "Document",
     "DocumentClaimant",
     "EntityTerm",
+    "FactTold",
     "Fetch",
     "FetchTold",
+    "FormalTold",
     "Handshake",
     "HeresayClient",
     "HeresayError",
@@ -124,6 +138,7 @@ __all__ = [
     "LookupGap",
     "LookupLimits",
     "LookupStep",
+    "LossTold",
     "Mention",
     "MentionClaimant",
     "MentionRef",
@@ -132,6 +147,8 @@ __all__ = [
     "NamedTerm",
     "PartTold",
     "PartsHeld",
+    "PassageTold",
+    "Published",
     "ReachedEnds",
     "ReachedHeld",
     "ReachedPending",
@@ -180,4 +197,5 @@ __all__ = [
     "WitnessedStatement",
     "WitnessedTold",
     "check_handshake",
+    "record_line",
 ]
